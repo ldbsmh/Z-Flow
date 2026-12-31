@@ -37,6 +37,9 @@ import java.lang.reflect.Modifier
  * 卡点在应用进程内部（`ImeTracker: onFailed at PHASE_CLIENT_VIEW_SERVED`），
  * 而 Android 17 已经删掉了 `IWindow.windowFocusChanged`，服务端无法再通知应用
  * 重新 startInput。三条被证伪的路子记在文件内 `restoreOnce` 下方的注释里。
+ * 2026-12-31 起改走窄版重建：用过输入法的任务跨屏迁移时强制 relaunch
+ * 一次（见 [noteImeVisible] / [forceRelaunchTopActivity] 与
+ * ImeUsageRegistry），没用过的保持不闪；真机验证前不算已修复。
  *
  * 所有调用都在 system_server 进程内完成（小窗本身就用 AMS.mContext 挂在这里），
  * `ServiceManager.getService` + `queryLocalInterface` 拿到的是服务实例本身，
@@ -215,8 +218,8 @@ object ImeRetrigger {
      * 根因：`FreeformManager.moveTaskFromDisplayToDefault` 调了
      * `HookReload.suppressNextRelaunch`，跨屏迁移时故意不让 Activity 重建，
      * 于是应用进程的 window / ViewRootImpl / IME 客户端状态和系统记录长期错位。
-     * 真正能修的是放开那次重建（代价：展开瞬间闪一下、页面状态可能重载），
-     * 目前按「保持展开不闪」取舍，接受这个缺陷。
+     * 真正能修的是放开那次重建（代价：展开瞬间闪一下、页面状态可能重载）。
+     * 2026-12-31 起只对用过输入法的任务放开并强制重建，没用过的保持不闪。
      */
 
     /**
@@ -267,6 +270,144 @@ object ImeRetrigger {
             results.add("byWindow=没有可用窗口 token")
         }
         return results.joinToString(" ")
+    }
+
+    // ========== 跨屏重建（用过输入法才重建） ==========
+
+    /**
+     * 键盘真正显示时登记 IME 会话归属。由 HookImeInsetsBridge 在
+     * IME 源变为可见时调用（WM 线程，可能持 global lock，只读字段、
+     * 不再抢锁）。扫所有屏的 IME 输入/挂载目标与焦点，命中应用窗口
+     * 就登记其 taskId+包名，供跨屏迁移时判定是否强制重建。
+     */
+    fun noteImeVisible() {
+        runCatching {
+            val wms = windowManagerService() ?: return
+            for (dc in displayContents(wms)) {
+                val displayId = displayIdOf(dc)
+                for (field in listOf("mImeInputTarget", "mImeLayeringTarget", "mCurrentFocus")) {
+                    val target = objectField(dc, field) ?: continue
+                    val pkg = packageOfWindowish(target) ?: continue
+                    if (pkg == "com.android.systemui") continue
+                    val taskId = taskIdOfWindowish(target)
+                    ImeUsageRegistry.markUsed(taskId, pkg)
+                    diag("noteImeVisible display=$displayId field=$field pkg=$pkg task=$taskId")
+                    return
+                }
+            }
+            diag("noteImeVisible 未找到应用窗口目标")
+        }.onFailure { diag("noteImeVisible 异常: ${describe(it)}") }
+    }
+
+    /**
+     * 迁移前判定该任务是否用过输入法。先查登记表；没登记再看源屏
+     * IME 目标是否正指向该任务包名（键盘刚用过、登记还没来得及的
+     * 情况），命中顺手登记。返回证据描述，null 表示没用过、保持不闪。
+     */
+    fun imeEvidenceForMove(taskId: Int, packageName: String?, sourceDisplayId: Int): String? {
+        ImeUsageRegistry.evidence(taskId, packageName)?.let { return it }
+        if (packageName.isNullOrEmpty()) return null
+        return runCatching {
+            val wms = windowManagerService() ?: return null
+            val dc = displayContentOf(wms, sourceDisplayId) ?: return null
+            for (field in listOf("mImeInputTarget", "mImeLayeringTarget")) {
+                val target = objectField(dc, field) ?: continue
+                if (packageOfWindowish(target) == packageName) {
+                    ImeUsageRegistry.markUsed(taskId, packageName)
+                    return "source-$field"
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
+    /**
+     * 给任务顶层 Activity 打 forceNewConfig，迁移的配置分发就会
+     * relaunch 它（与 HookReload 的强制判定互为兜底：判定没被调用
+     * 或变化位为 0 时，forceNewConfig 仍能在下一次配置分发时生效）。
+     * 返回执行结果描述，写进迁移日志判别哪条路生效。
+     */
+    fun forceRelaunchTopActivity(taskId: Int): String {
+        return runCatching {
+            val wms = windowManagerService() ?: return "拿不到 window 服务"
+            val root = objectField(wms, "mRoot") ?: objectField(wms, "mRootWindowContainer")
+                ?: return "找不到 root"
+            val lock = objectField(wms, "mGlobalLock")
+
+            fun work(): String {
+                val task = findTask(root, taskId) ?: return "找不到 task=$taskId"
+                val activity = topActivityOf(task) ?: return "task=$taskId 无顶层 Activity"
+                val set = runCatching {
+                    XposedHelpers.setBooleanField(activity, "forceNewConfig", true)
+                    "forceNewConfig=true"
+                }.getOrElse { "forceNewConfig 设置失败(${describe(it)})" }
+                return "$set activity=${activity.javaClass.simpleName}"
+            }
+
+            if (lock != null) synchronized(lock) { work() } else work()
+        }.getOrElse { "异常: ${describe(it)}" }
+    }
+
+    private fun findTask(root: Any, taskId: Int): Any? {
+        for (name in listOf("anyTaskForId", "getTask")) {
+            runCatching { XposedHelpers.callMethod(root, name, taskId) }
+                .getOrNull()?.let { return it }
+        }
+        // Android 17 部分构建只有带 Predicate 的重载，按签名兜底。
+        for (method in allMethodsOf(root)) {
+            if (method.name != "anyTaskForId" && method.name != "getTask") continue
+            if (method.parameterCount != 1) continue
+            if (method.parameterTypes[0] != Int::class.javaPrimitiveType) continue
+            runCatching { method.invoke(root, taskId) }.getOrNull()?.let { return it }
+        }
+        return null
+    }
+
+    private fun topActivityOf(task: Any): Any? {
+        for (name in listOf("getTopMostActivity", "topRunningActivity", "getTopActivity")) {
+            runCatching { XposedHelpers.callMethod(task, name) }
+                .getOrNull()?.let { return it }
+        }
+        return objectField(task, "mTopActivity")
+    }
+
+    /** WindowState / ImeInputTarget 包装里抠包名。 */
+    private fun packageOfWindowish(target: Any): String? {
+        objectField(target, "mAttrs")?.let { attrs ->
+            objectField(attrs, "packageName")?.toString()?.let { return it }
+        }
+        runCatching { XposedHelpers.callMethod(target, "getOwningPackage") as? String }
+            .getOrNull()?.let { return it }
+        for (field in listOf("mWindowState", "mTarget", "mActivityRecord")) {
+            objectField(target, field)?.let { inner ->
+                if (inner !== target) packageOfWindowish(inner)?.let { return it }
+            }
+        }
+        objectField(target, "info")?.let { info ->
+            objectField(info, "packageName")?.toString()?.let { return it }
+        }
+        return objectField(target, "packageName")?.toString()
+    }
+
+    /** WindowState / ImeInputTarget 包装里抠 taskId。 */
+    private fun taskIdOfWindowish(target: Any): Int {
+        runCatching { XposedHelpers.callMethod(target, "getTask") }.getOrNull()?.let { task ->
+            val id = intField(task, "mTaskId", -1)
+            if (id > 0) return id
+        }
+        objectField(target, "mTask")?.let { task ->
+            val id = intField(task, "mTaskId", -1)
+            if (id > 0) return id
+        }
+        for (field in listOf("mWindowState", "mTarget", "mActivityRecord")) {
+            objectField(target, field)?.let { inner ->
+                if (inner !== target) {
+                    val id = taskIdOfWindowish(inner)
+                    if (id > 0) return id
+                }
+            }
+        }
+        return -1
     }
 
     /**
