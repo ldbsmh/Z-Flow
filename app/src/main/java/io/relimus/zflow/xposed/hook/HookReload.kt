@@ -1,23 +1,38 @@
 package io.relimus.zflow.xposed.hook
 
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.os.Handler
 import android.os.Looper
 import android.view.Display
+import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedHelpers
 import io.github.kyuubiran.ezxhelper.core.finder.MethodFinder
 import io.github.kyuubiran.ezxhelper.core.util.ClassUtil.loadClass
 import io.github.kyuubiran.ezxhelper.xposed.dsl.HookFactory.`-Static`.createHook
 import io.relimus.zflow.utils.cast
+import io.relimus.zflow.xposed.hook.utils.XLog
 import io.relimus.zflow.xposed.services.FreeformManager
+import java.lang.reflect.Method
 import java.util.Collections
 
 
 object HookReload {
 
+    private const val TAG = "HookReload"
     private const val RELAUNCH_SUPPRESSION_TIMEOUT_MS = 5000L
-    val activityRecordClass = loadClass("com.android.server.wm.ActivityRecord")
-    val configurationClass = loadClass("android.content.res.Configuration")
+
+    // 类加载失败不能在 object 初始化时抛：那会冒泡出 handleLoadPackage，
+    // 在 system_server 里等于软重启。拿不到就降级为「本功能不可用」。
+    private val activityRecordClass: Class<*>? by lazy {
+        runCatching { loadClass("com.android.server.wm.ActivityRecord") }.getOrNull()
+    }
+    private val recreatePolicyClass: Class<*>? by lazy {
+        runCatching {
+            loadClass("com.android.server.wm.AppCompatRecreateOnConfigChangePolicy")
+        }.getOrNull()
+    }
+
     private val trackedTaskIds = Collections.synchronizedSet(mutableSetOf<Int>())
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -51,51 +66,140 @@ object HookReload {
     private var hookGeneration = -1L
 
     private fun hookRelaunchMethod() {
-        MethodFinder.fromClass(activityRecordClass)
-            .filterByName("shouldRelaunchLocked")
-            .filterByParamCount(2)
-            .filterByParamTypes(
-                Int::class.javaPrimitiveType,
-                configurationClass
+        // 优先 ActivityRecord 上的方法；新版 AOSP 把判定挪到了
+        // AppCompatRecreateOnConfigChangePolicy，ActivityRecord 上就没有了。
+        // 只 Hook 命中的那一个，两个都 Hook 会重复判定、重复打日志。
+        val onActivityRecord = findRelaunchMethod(activityRecordClass)
+        val target = onActivityRecord ?: findRelaunchMethod(recreatePolicyClass)
+        if (target == null) {
+            XLog.e(
+                "$TAG: shouldRelaunchLocked not found on ActivityRecord or " +
+                    "AppCompatRecreateOnConfigChangePolicy, reload suppression disabled"
             )
-            .first()
-            .createHook {
-                after {
-                    val activityRecord = it.thisObject
-
-                    // 小窗（受管虚拟屏）上一律不 relaunch。
-                    //
-                    // 根因：微信 ChattingUI 只声明了
-                    // configChanges="keyboardHidden|orientation|screenSize"。
-                    // 打开半透明的 ImageGalleryUI（图片大图页）时，系统会在同一个
-                    // task 内创建 TaskFragment 并下发配置变化，ChattingUI 处理不了
-                    // 就被整体 relaunch（销毁+重建，实测 finishDrawing 254ms）。
-                    // 重建空档里虚拟屏没有稳定内容，于是出现“闪一下像刷新页面”。
-                    //
-                    // 抑制后 Activity 走 onConfigurationChanged 承接变化，不再重建。
-                    if (isOnManagedDisplay(activityRecord)) {
-                        // 仅受管小窗上的 Activity 才放开 resize，默认屏 Activity 共享的 ActivityInfo 不能被改写
-                        val info = XposedHelpers.getObjectField(activityRecord, "info").cast<ActivityInfo>()
-                        XposedHelpers.setIntField(info, "resizeMode", 2)
-                        it.result = false
-                        return@after
-                    }
-
-                    val task = XposedHelpers.callMethod(activityRecord, "getTask") ?: return@after
-                    val taskId = XposedHelpers.getIntField(task, "mTaskId")
-
-                    // Display migration can query this once per ActivityRecord in the task.
-                    if (trackedTaskIds.contains(taskId)) {
-                        it.result = false
-                    }
-                }
+            return
+        }
+        val fromPolicy = onActivityRecord == null
+        XLog.i("$TAG: hooked shouldRelaunchLocked on ${target.declaringClass.name}")
+        target.createHook {
+            after { param ->
+                // 判定里任何反射失败都不能冒泡进 system_server 的配置分发，
+                // 失败就保持原生结果。
+                runCatching { handleRelaunchDecision(param, fromPolicy) }
+                    .onFailure { XLog.e("$TAG: decision failed, keep native result", it) }
             }
+        }
     }
 
-    /** 该 ActivityRecord 是否位于 Z-Flow 受管的小窗虚拟屏上。 */
-    private fun isOnManagedDisplay(activityRecord: Any?): Boolean {
-        activityRecord ?: return false
-        val displayId = runCatching {
+    private fun findRelaunchMethod(clazz: Class<*>?): Method? {
+        clazz ?: return null
+        return runCatching {
+            MethodFinder.fromClass(clazz)
+                .filterByName("shouldRelaunchLocked")
+                .filterByParamCount(2)
+                .filterByParamTypes(
+                    Int::class.javaPrimitiveType,
+                    Configuration::class.java
+                )
+                .toList()
+                .firstOrNull()
+        }.getOrNull()
+    }
+
+    private fun handleRelaunchDecision(param: XC_MethodHook.MethodHookParam, fromPolicy: Boolean) {
+        // 只在原生判定要 relaunch 时干预；原结果为 false 时什么都不改，
+        // 也不打日志（那是绝大多数调用）。
+        if (param.result != true) return
+        val changes = param.args.getOrNull(0) as? Int ?: return
+
+        val activityRecord = if (fromPolicy) {
+            // policy 对象上 ActivityRecord 在 mActivityRecord 字段里。
+            runCatching { XposedHelpers.getObjectField(param.thisObject, "mActivityRecord") }
+                .getOrNull()
+        } else {
+            param.thisObject
+        } ?: return
+
+        val displayId = displayIdOf(activityRecord)
+        val managed = displayId > Display.DEFAULT_DISPLAY &&
+            FreeformManager.isManagedDisplay(displayId)
+        val taskId = taskIdOf(activityRecord)
+        val tracked = taskId > 0 && trackedTaskIds.contains(taskId)
+        if (!managed && !tracked) return
+
+        // 小窗（受管虚拟屏）上抑制尺寸类 relaunch 的根因（微信大图页）：
+        // ChattingUI 只声明了 configChanges="keyboardHidden|orientation|screenSize"，
+        // 打开半透明的 ImageGalleryUI 时系统在同一 task 内创建 TaskFragment
+        // 并下发配置变化，处理不了的那部分位会让 ChattingUI 被整体 relaunch
+        // （销毁+重建），重建空档里虚拟屏没有稳定内容，表现为闪一下像刷新。
+        // 但无条件抑制会把键盘显隐等敏感位也吞掉：Android 16 QPR2 上小窗内
+        // 第一次调软键盘后输入法再也唤不出来（放大主屏也然，须锁屏触发
+        // 配置变更才恢复）。所以按 unhandled 变化位收窄，见
+        // ReloadSuppressionPolicy。
+        //
+        // tracked 迁移窗优先于 managed：任务刚搬进虚拟屏时 displayId 可能
+        // 已经是受管屏，但这次变更是迁移带出来的显示能力位差异，按迁移
+        // 规则判才不会在展开/收起瞬间 relaunch；keyboardHidden 在迁移
+        // 规则里同样放行，不影响输入法。
+        val path = if (tracked) {
+            ReloadSuppressionPolicy.Path.TRACKED
+        } else {
+            ReloadSuppressionPolicy.Path.MANAGED
+        }
+
+        val info = runCatching {
+            XposedHelpers.getObjectField(activityRecord, "info").cast<ActivityInfo>()
+        }.getOrNull()
+        val handled = handledConfigMask(info)
+        val decision = ReloadSuppressionPolicy.decide(changes, handled, path)
+
+        // 判别日志：原结果为 true 且命中受管屏/tracked 时一行打全。
+        // QPR2 真机第一次调键盘时看这行，就能确认是哪一位在变、
+        // 是被抑制还是放行，不用再猜一轮。
+        XLog.i(
+            "$TAG: pkg=${packageNameOf(activityRecord, info)} display=$displayId " +
+                "task=$taskId path=${path.name.lowercase()} managed=$managed tracked=$tracked " +
+                "changes=0x${changes.toString(16)}(${ReloadSuppressionPolicy.decode(changes)}) " +
+                "handled=0x${handled.toString(16)} " +
+                "unhandled=0x${decision.unhandled.toString(16)}" +
+                "(${ReloadSuppressionPolicy.decode(decision.unhandled)}) " +
+                "decision=${if (decision.suppress) "suppress" else "pass"} " +
+                "reason=${decision.reason}"
+        )
+
+        if (!decision.suppress) return
+
+        if (managed && info != null) {
+            // 只在真正抑制受管小窗重载时才放开 resize；ActivityInfo 是
+            // 共享的，每次调用都改会把默认屏上的同一 Activity 也改掉。
+            runCatching { XposedHelpers.setIntField(info, "resizeMode", 2) }
+        }
+        param.result = false
+    }
+
+    /** Activity 已声明处理的配置掩码：优先 getRealConfigChanged，回退字段。 */
+    private fun handledConfigMask(info: ActivityInfo?): Int {
+        info ?: return 0
+        return runCatching {
+            XposedHelpers.callMethod(info, "getRealConfigChanged") as Int
+        }.getOrElse { info.configChanges }
+    }
+
+    private fun packageNameOf(activityRecord: Any, info: ActivityInfo?): String {
+        info?.packageName?.let { return it }
+        return runCatching {
+            XposedHelpers.getObjectField(activityRecord, "packageName") as? String
+        }.getOrNull() ?: "unknown"
+    }
+
+    private fun taskIdOf(activityRecord: Any): Int {
+        return runCatching {
+            val task = XposedHelpers.callMethod(activityRecord, "getTask") ?: return -1
+            XposedHelpers.getIntField(task, "mTaskId")
+        }.getOrDefault(-1)
+    }
+
+    private fun displayIdOf(activityRecord: Any): Int {
+        return runCatching {
             XposedHelpers.callMethod(activityRecord, "getDisplayId") as Int
         }.getOrElse {
             runCatching {
@@ -104,7 +208,5 @@ object HookReload {
                 XposedHelpers.getIntField(dc, "mDisplayId")
             }.getOrDefault(-1)
         }
-        return displayId > Display.DEFAULT_DISPLAY &&
-            FreeformManager.isManagedDisplay(displayId)
     }
 }
