@@ -33,6 +33,8 @@ import io.relimus.zflow.xposed.hook.HookReload
 import io.relimus.zflow.xposed.hook.utils.XLog
 import io.relimus.zflow.xposed.ui.config.FreeformConfig
 import io.relimus.zflow.xposed.ui.window.FreeformWindow
+import io.relimus.zflow.xposed.utils.ImeRetrigger
+import io.relimus.zflow.xposed.utils.ImeUsageRegistry
 import io.relimus.zflow.xposed.utils.Instances
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -109,6 +111,7 @@ object FreeformManager : IFreeformManager.Stub() {
         override fun onTaskRemovalStarted(taskInfo: ActivityManager.RunningTaskInfo) {
             runOnMainThread {
                 val removedTaskId = taskInfo.taskId
+                ImeUsageRegistry.clearTask(removedTaskId)
                 expectedMoveToDefaultAt.remove(removedTaskId)
                 lastBounceDefendAt.remove(removedTaskId)
                 val removedPackage = taskPackageMap.remove(removedTaskId)
@@ -190,7 +193,11 @@ object FreeformManager : IFreeformManager.Stub() {
                     bindTaskToWindowIfMatch(taskId, newDisplayId)
                 }
 
-                if (previousDisplayId != null && previousDisplayId != 0 && newDisplayId == 0) {
+                if (previousDisplayId != null && previousDisplayId != 0 && newDisplayId == 0 &&
+                    !HookReload.isForceRelaunchPending(taskId)
+                ) {
+                    // 用过输入法的任务已登记强制重建，这里不能再补抑制登记
+                    // 把它盖掉；没登记的保持原来的不闪迁移。
                     HookReload.suppressNextRelaunch(taskId)
                 }
 
@@ -460,10 +467,8 @@ object FreeformManager : IFreeformManager.Stub() {
             )
             // Moving an existing fullscreen task changes its display bounds. Some
             // apps finish or recreate their root activity during that transition.
-            HookReload.suppressNextRelaunch(rootTaskId)
-            if (rootTaskId != taskId) {
-                HookReload.suppressNextRelaunch(taskId)
-            }
+            // 但用过输入法的任务必须重建，否则 IME 会话留在旧屏、新屏唤不出。
+            prepareCrossDisplayMove(taskId, rootTaskId, currentDisplayId, displayId)
             Instances.activityTaskManager.moveRootTaskToDisplay(rootTaskId, displayId)
             // 只表示请求已成功提交，不同步判断最终状态。
             true
@@ -477,6 +482,49 @@ object FreeformManager : IFreeformManager.Stub() {
             )
             false
         }
+    }
+
+    /**
+     * 跨屏迁移前的重载策略二选一：
+     * - 用过输入法：登记强制重建 + 给顶层 Activity 打 forceNewConfig，
+     *   迁移后 Activity 重建、IME 会话在新屏重新绑定（代价闪一下）；
+     * - 没用过：抑制重载，迁移保持不闪。
+     * 判定证据与执行结果都打一行日志，真机一次复现就能判别走的哪条。
+     */
+    private fun prepareCrossDisplayMove(
+        taskId: Int,
+        rootTaskId: Int,
+        sourceDisplayId: Int,
+        targetDisplayId: Int
+    ) {
+        val packageName = taskPackageMap[rootTaskId] ?: taskPackageMap[taskId]
+        val evidence = ImeRetrigger.imeEvidenceForMove(rootTaskId, packageName, sourceDisplayId)
+            ?: if (taskId != rootTaskId) {
+                ImeRetrigger.imeEvidenceForMove(taskId, packageName, sourceDisplayId)
+            } else {
+                null
+            }
+        if (evidence == null) {
+            HookReload.suppressNextRelaunch(rootTaskId)
+            if (rootTaskId != taskId) {
+                HookReload.suppressNextRelaunch(taskId)
+            }
+            XLog.i(
+                "ImeCrossDisplay: task=$rootTaskId pkg=$packageName " +
+                    "from=$sourceDisplayId to=$targetDisplayId evidence=none decision=suppress"
+            )
+            return
+        }
+        HookReload.requestForceRelaunch(rootTaskId)
+        if (rootTaskId != taskId) {
+            HookReload.requestForceRelaunch(taskId)
+        }
+        val force = ImeRetrigger.forceRelaunchTopActivity(rootTaskId)
+        XLog.i(
+            "ImeCrossDisplay: task=$rootTaskId pkg=$packageName " +
+                "from=$sourceDisplayId to=$targetDisplayId evidence=$evidence " +
+                "decision=force-relaunch force=$force"
+        )
     }
 
     fun moveTaskFromDisplayToDefault(displayId: Int, fallbackTaskId: Int): Boolean {
@@ -511,7 +559,11 @@ object FreeformManager : IFreeformManager.Stub() {
                 }
                 true
             } else {
-                HookReload.suppressNextRelaunch(rootTaskId)
+                // 展开回全屏同理：用过输入法就强制重建一次，
+                // 否则全屏点输入框键盘唤不出来（已知局限，见 ImeRetrigger）。
+                prepareCrossDisplayMove(
+                    taskIdToMove, rootTaskId, currentDisplayId, Display.DEFAULT_DISPLAY
+                )
                 Instances.activityTaskManager.moveRootTaskToDisplay(
                     rootTaskId,
                     Display.DEFAULT_DISPLAY

@@ -15,6 +15,7 @@ import io.github.kyuubiran.ezxhelper.xposed.dsl.HookFactory.`-Static`.createHook
 import io.relimus.zflow.utils.cast
 import io.relimus.zflow.xposed.hook.utils.XLog
 import io.relimus.zflow.xposed.services.FreeformManager
+import io.relimus.zflow.xposed.utils.ImeRetrigger
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -79,6 +80,10 @@ object HookImeInsetsBridge {
     // 多个 WM 线程并发读写；普通 HashMap 丢 entry 会漏打 IME 补丁，出现键盘高度闪跳
     private val lastAppliedStateByDisplay = java.util.concurrent.ConcurrentHashMap<Int, AppliedImeState>()
     private val lastObservedSourceStateByDisplay = java.util.concurrent.ConcurrentHashMap<Int, AppliedImeState>()
+
+    /** IME 可见边沿标记：只在 false->true 时登记一次会话归属。 */
+    @Volatile
+    private var lastNotedImeVisible = false
 
     fun init() {
         if (inited && hookGeneration == HookRegistry.generation) return
@@ -149,6 +154,17 @@ object HookImeInsetsBridge {
         if (sourceBounds.height() <= 0) return
 
         val sourceImeState = readImeSourceState(provider) ?: return
+
+        // 键盘真正显示 = IME 会话已建立并绑在这块屏上，登记归属任务，
+        // 跨屏迁移时据此决定是否强制重建（见 ImeUsageRegistry）。
+        // 必须在 managedDisplayIds 为空的早退之前：全屏用键盘时没有
+        // 小窗，同样要登记，否则之后切小窗判定不到。用独立的边沿
+        // 标记去重，不动下面镜像用的 observedState 记录时机。
+        if (sourceImeState.visible && !lastNotedImeVisible) {
+            ImeRetrigger.noteImeVisible()
+        }
+        lastNotedImeVisible = sourceImeState.visible
+
         val managedDisplayIds = FreeformManager.getManagedDisplayIds()
         if (managedDisplayIds.isEmpty()) return
 

@@ -34,6 +34,12 @@ object HookReload {
     }
 
     private val trackedTaskIds = Collections.synchronizedSet(mutableSetOf<Int>())
+
+    /**
+     * 跨屏迁移时要求强制重建的任务（用过输入法，IME 会话绑在旧屏）。
+     * 命中一次判定即消费，避免窗口期内反复 relaunch。
+     */
+    private val forceRelaunchTaskIds = Collections.synchronizedSet(mutableSetOf<Int>())
     private val mainHandler = Handler(Looper.getMainLooper())
 
     fun suppressNextRelaunch(taskId: Int) {
@@ -49,6 +55,26 @@ object HookReload {
         trackedTaskIds.remove(taskId)
     }
 
+    /**
+     * 登记一次跨屏强制重建：迁移带来的配置分发里把判定改成 relaunch，
+     * 让客户端 IME 会话在新屏重新绑定。同时清掉该任务的抑制登记，
+     * 两条规则不能同时生效。5 秒内没等到配置分发就过期（迁移没产生
+     * 配置变化时靠 ImeRetrigger.forceRelaunchTopActivity 的
+     * forceNewConfig 兜底，日志会写明哪条路生效）。
+     */
+    fun requestForceRelaunch(taskId: Int) {
+        if (taskId <= 0) return
+        trackedTaskIds.remove(taskId)
+        forceRelaunchTaskIds.add(taskId)
+        mainHandler.postDelayed(
+            { forceRelaunchTaskIds.remove(taskId) },
+            RELAUNCH_SUPPRESSION_TIMEOUT_MS
+        )
+    }
+
+    fun isForceRelaunchPending(taskId: Int): Boolean =
+        taskId > 0 && forceRelaunchTaskIds.contains(taskId)
+
     fun init() {
         if (inited && hookGeneration == HookRegistry.generation) return
         hookGeneration = HookRegistry.generation
@@ -56,6 +82,7 @@ object HookReload {
 
         // 热重载时清空运行期状态
         trackedTaskIds.clear()
+        forceRelaunchTaskIds.clear()
 
         hookRelaunchMethod()
 
@@ -106,18 +133,34 @@ object HookReload {
     }
 
     private fun handleRelaunchDecision(param: XC_MethodHook.MethodHookParam, fromPolicy: Boolean) {
+        val changes = param.args.getOrNull(0) as? Int ?: return
+
+        // 强制重建登记优先于一切：原结果为 false 也要改成 true。
+        // 现场日志证明迁移时原结果根本不为 true（微信声明处理了大部分
+        // 配置位），只放开抑制等于什么都不做，必须主动要求 relaunch。
+        // 没有登记时走快路径，不给绝大多数调用加反射开销。
+        if (forceRelaunchTaskIds.isNotEmpty()) {
+            val record = activityRecordOf(param, fromPolicy)
+            val forceTaskId = record?.let { taskIdOf(it) } ?: -1
+            if (forceTaskId > 0 && forceRelaunchTaskIds.remove(forceTaskId)) {
+                XLog.i(
+                    "$TAG: pkg=${record?.let { packageNameOf(it, null) }} " +
+                        "display=${record?.let { displayIdOf(it) }} task=$forceTaskId " +
+                        "changes=0x${changes.toString(16)}" +
+                        "(${ReloadSuppressionPolicy.decode(changes)}) " +
+                        "original=${param.result} decision=force-relaunch " +
+                        "reason=ime-used-cross-display"
+                )
+                param.result = true
+                return
+            }
+        }
+
         // 只在原生判定要 relaunch 时干预；原结果为 false 时什么都不改，
         // 也不打日志（那是绝大多数调用）。
         if (param.result != true) return
-        val changes = param.args.getOrNull(0) as? Int ?: return
 
-        val activityRecord = if (fromPolicy) {
-            // policy 对象上 ActivityRecord 在 mActivityRecord 字段里。
-            runCatching { XposedHelpers.getObjectField(param.thisObject, "mActivityRecord") }
-                .getOrNull()
-        } else {
-            param.thisObject
-        } ?: return
+        val activityRecord = activityRecordOf(param, fromPolicy) ?: return
 
         val displayId = displayIdOf(activityRecord)
         val managed = displayId > Display.DEFAULT_DISPLAY &&
@@ -174,6 +217,17 @@ object HookReload {
             runCatching { XposedHelpers.setIntField(info, "resizeMode", 2) }
         }
         param.result = false
+    }
+
+    private fun activityRecordOf(
+        param: XC_MethodHook.MethodHookParam,
+        fromPolicy: Boolean
+    ): Any? = if (fromPolicy) {
+        // policy 对象上 ActivityRecord 在 mActivityRecord 字段里。
+        runCatching { XposedHelpers.getObjectField(param.thisObject, "mActivityRecord") }
+            .getOrNull()
+    } else {
+        param.thisObject
     }
 
     /** Activity 已声明处理的配置掩码：优先 getRealConfigChanged，回退字段。 */
